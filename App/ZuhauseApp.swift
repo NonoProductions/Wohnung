@@ -20,6 +20,7 @@ struct ZuhauseApp: App {
             if phase == .active {
                 appleScenes.onError = { [store] in store.showError($0) }
                 appleScenes.start()
+                Task { await SignatureReminder.schedule() }
             }
         }
     }

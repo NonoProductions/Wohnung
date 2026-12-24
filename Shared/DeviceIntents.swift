@@ -3,6 +3,7 @@ import WidgetKit
 
 enum WidgetKinds {
     static let favorites = "FavoritesWidget"
+    static let vacation = "VacationWidget"
 }
 
 /// A switchable Home Assistant entity as seen by Siri, Shortcuts and the widget.

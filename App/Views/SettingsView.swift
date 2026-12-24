@@ -11,6 +11,18 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             List {
+                if store.vacation != nil {
+                    Section {
+                        VacationCard()
+                            .listRowInsets(EdgeInsets())
+                            .listRowBackground(Color.clear)
+                    } header: {
+                        Text("Urlaub")
+                    } footer: {
+                        Text("Home Assistant stellt im Urlaub alle Zimmer auf Abwesend, schaltet die Lichter aus und macht nach 10 Minuten den Alarm scharf. 5 Stunden vor der Rückkehr heizen die Zimmer wieder vor.")
+                    }
+                }
+
                 Section {
                     Button("Räume sortieren") { isSortingRooms = true }
                         .disabled(store.rooms.count < 2)
@@ -52,6 +64,17 @@ struct SettingsView: View {
                     Text("Siri")
                 } footer: {
                     Text("Apple verlangt den App-Namen im Satz. Für kürzere Befehle wie „Stehlampe an“ lege in der Kurzbefehle-App einen eigenen Kurzbefehl mit der Aktion „Gerät einschalten“ an.")
+                }
+
+                if let expiry = SignatureReminder.expirationDate {
+                    Section {
+                        LabeledContent("Signatur gültig bis") {
+                            Text(expiry.formatted(date: .abbreviated, time: .shortened))
+                                .foregroundStyle(expiry.timeIntervalSinceNow < 24 * 60 * 60 ? .red : .secondary)
+                        }
+                    } footer: {
+                        Text("Einen Tag vorher bekommst du eine Mitteilung, damit du die App rechtzeitig neu installieren kannst.")
+                    }
                 }
 
                 Section {
@@ -127,7 +150,7 @@ private struct HeatingSettingsSection: View {
                     NavigationLink {
                         WakeUpView()
                     } label: {
-                        LabeledContent("Morgens aufwärmen", value: warmupSummary(warmup))
+                        LabeledContent("Aufwärmen", value: warmupSummary(warmup))
                     }
                 }
             } header: {

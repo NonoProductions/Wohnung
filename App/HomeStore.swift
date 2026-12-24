@@ -29,6 +29,9 @@ final class HomeStore {
     /// True once a connection problem has lasted longer than `connectionBannerDelay`.
     /// Short drops (app reopened, Wi-Fi hiccup) reconnect silently without a banner.
     private(set) var isConnectionProblemVisible = false
+    /// True while the shown states may be out of date: after the app was in the background or the connection
+    /// dropped, until Home Assistant has sent the current states.
+    private(set) var isStale = true
     /// Scenes that were just activated, for a short highlight.
     private(set) var recentlyActivated: Set<String> = []
     /// The entity whose detail sheet is shown.
@@ -106,6 +109,7 @@ final class HomeStore {
         connectionTask = nil
         client.disconnect()
         status = .idle
+        isStale = true
         hideConnectionBanner()
     }
 
@@ -152,6 +156,7 @@ final class HomeStore {
         while !Task.isCancelled {
             guard let configuration, let token = TokenStore.load() else { return }
             status = .connecting
+            isStale = true
             scheduleConnectionBanner()
             do {
                 try await runConnection(configuration: configuration, token: token)
@@ -161,6 +166,7 @@ final class HomeStore {
                 return
             } catch {}
             guard !Task.isCancelled else { return }
+            isStale = true
 
             // Exponential backoff: 1, 2, 4, 8, 16, 32, then every 60 seconds.
             failedAttempts += 1
@@ -212,11 +218,17 @@ final class HomeStore {
     private func loadEverything() async throws {
         try await client.send("subscribe_events", ["event_type": "state_changed"])
 
+        // After a reconnect the rooms are already known: replace the old states right away
+        // instead of leaving them on screen until the registries are loaded.
+        let isReconnect = !areas.isEmpty && !entities.isEmpty
+        if isReconnect { try await loadStates() }
+
         // Registries need an admin token; without them the app still works, just without rooms.
         let areaList = try? await client.send("config/area_registry/list").decode([AreaEntry].self)
         let deviceList = try? await client.send("config/device_registry/list").decode([DeviceEntry].self)
         let entityList = try? await client.send("config/entity_registry/list").decode([EntityEntry].self)
-        let states = try await client.send("get_states").decode([HAEntity].self)
+        // The connection broke while reconnecting: keep the rooms already known.
+        if isReconnect, areaList == nil || deviceList == nil || entityList == nil { return }
 
         let deviceAreas = Dictionary(
             (deviceList ?? []).compactMap { device in device.areaId.map { (device.id, $0) } },
@@ -240,6 +252,20 @@ final class HomeStore {
         self.entityDevices = entityDevices
         hiddenEntities = hidden
         categorizedEntities = categorized
+        if isReconnect {
+            // The states are already current (and kept up to date by events), only the rooms may have changed.
+            resolvedAreas = resolveAreas()
+        } else {
+            try await loadStates()
+        }
+
+        persistNow()
+        ZuhauseShortcuts.updateAppShortcutParameters()
+    }
+
+    /// Replaces all states with the current ones from Home Assistant.
+    private func loadStates() async throws {
+        let states = try await client.send("get_states").decode([HAEntity].self)
         for change in pending.values { change.timeout.cancel() }
         pending.removeAll()
         // Scenes come from Apple Home (AppleHomeScenes), Home Assistant's own scenes are left out everywhere.
@@ -253,9 +279,7 @@ final class HomeStore {
         }
         for group in entities.values where group.isGroupLight { correctGroupState(group.entityId) }
         resolvedAreas = resolveAreas()
-
-        persistNow()
-        ZuhauseShortcuts.updateAppShortcutParameters()
+        isStale = false
     }
 
     /// Home Assistant scenes, replaced by the scenes from Apple Home.
@@ -290,6 +314,7 @@ final class HomeStore {
             entities[entityId] = nil
         }
         if favorites.contains(entityId) { favoritesChanged = true }
+        if VacationMode.entityIds.contains(entityId) { WidgetCenter.shared.reloadTimelines(ofKind: WidgetKinds.vacation) }
         schedulePersist()
     }
 
@@ -406,31 +431,130 @@ final class HomeStore {
         perform(ServiceCall(domain: entity.domain, service: "set_datetime", entityId: entity.entityId, data: ["time": .string(time)]), predicted: predicted)
     }
 
-    /// Sets the heater fan speed. A speed above 0 also switches the plug on, otherwise the fans would not run.
+    /// Sets the heater fan speed by hand. Switches to manual, so the automation does not overwrite it,
+    /// and switches the plug on for a speed above 0, otherwise the fans would not run.
     func setFanSpeed(_ fan: RoomFan, to value: Double) {
         Haptics.tap()
+        takeOverFan(fan)
         setValue(fan.speed, to: value)
-        if value > 0, !fan.isPowered { setFanPower(fan, on: true) }
+        if value > 0, !fan.isPowered { switchFanPlug(fan, on: true) }
     }
 
-    /// Switches the plug of the heater fans.
+    /// Switches the plug of the heater fans by hand (manual from then on).
     func setFanPower(_ fan: RoomFan, on: Bool) {
         guard let power = fan.power, !power.isUnavailable else { return }
         Haptics.tap()
+        takeOverFan(fan)
+        switchFanPlug(fan, on: on)
+    }
+
+    /// Automatik: the automation decides right away again. Manuell: the current speed and plug stay as they are.
+    func setFanAutomatic(_ fan: RoomFan, on: Bool) {
+        Haptics.tap()
+        if let manual = fan.manual {
+            var predicted = manual
+            predicted.state = on ? "off" : "on"
+            perform(.power(entityId: manual.entityId, on: !on), predicted: predicted)
+        } else if let automation = fan.automation {
+            // Without the manual helper, fall back to turning the automation itself on or off.
+            var predicted = automation
+            predicted.state = on ? "on" : "off"
+            perform(.power(entityId: automation.entityId, on: on), predicted: predicted)
+            if on { perform(ServiceCall(domain: "automation", service: "trigger", entityId: automation.entityId)) }
+        }
+    }
+
+    private func takeOverFan(_ fan: RoomFan) {
+        guard let manual = fan.manual, manual.state != "on" else { return }
+        var predicted = manual
+        predicted.state = "on"
+        perform(.power(entityId: manual.entityId, on: true), predicted: predicted)
+    }
+
+    private func switchFanPlug(_ fan: RoomFan, on: Bool) {
+        guard let power = fan.power, power.state != (on ? "on" : "off") else { return }
         var predicted = power
         predicted.state = on ? "on" : "off"
         perform(.power(entityId: power.entityId, on: on), predicted: predicted)
     }
 
-    /// Turns the "Heizungslüfter" automation on or off. Turning it on also runs it once, so the fans
-    /// follow the room's heat demand right away instead of at the next change.
-    func setFanAutomatic(_ fan: RoomFan, on: Bool) {
-        guard let automation = fan.automation else { return }
+    /// How fast the fans really turned over the last hours: the speed while the plug was on, 0 while it was off.
+    func fanHistory(_ fan: RoomFan, hours: Int) async throws -> [HistoryPoint] {
+        let ids = [fan.speed.entityId] + (fan.power.map { [$0.entityId] } ?? [])
+        let history = try await stateHistory(of: ids, hours: hours)
+        var events: [(date: Date, isSpeed: Bool, state: String)] = []
+        for change in history[fan.speed.entityId] ?? [] { events.append((change.date, true, change.state)) }
+        if let power = fan.power {
+            for change in history[power.entityId] ?? [] { events.append((change.date, false, change.state)) }
+        }
+        events.sort { $0.date < $1.date }
+
+        var speed: Double?
+        var powered = fan.power == nil
+        var points: [HistoryPoint] = []
+        for event in events {
+            if event.isSpeed {
+                if let value = Double(event.state) { speed = value }
+            } else if event.state == "on" || event.state == "off" {
+                powered = event.state == "on"
+            }
+            guard let speed else { continue }
+            let point = HistoryPoint(date: event.date, value: powered ? speed : 0)
+            if points.last?.date == point.date { points[points.count - 1] = point } else { points.append(point) }
+        }
+        points.append(HistoryPoint(date: .now, value: fan.effectiveSpeed))
+        return points
+    }
+
+    // MARK: Vacation
+
+    /// Sends a service call and waits until HA has run it (for steps that must happen in order).
+    private func callAndWait(_ call: ServiceCall) async throws {
+        try await client.send("call_service", call.websocketPayload)
+    }
+
+    private func setReturnCall(_ date: Date) -> ServiceCall {
+        ServiceCall(domain: "input_datetime", service: "set_datetime", entityId: VacationMode.returnId,
+                    data: ["datetime": .string(VacationMode.stateString(for: date))])
+    }
+
+    /// Sets the return time and the vacation temperature first, then turns the vacation mode on.
+    /// Everything else (heating, lights, alarm) is done by HA. Throws if a step was rejected; the mode then stays off.
+    func startVacation(returnDate: Date?, temperature: Double?) async throws {
+        guard let vacation, vacation.isAvailable else { throw HAError.server("Der Urlaubsmodus ist nicht verfügbar.") }
+        if let returnDate, vacation.returnTime != nil {
+            try await callAndWait(setReturnCall(returnDate))
+        }
+        if let temperature, vacation.temperature != nil {
+            try await callAndWait(ServiceCall(domain: "input_number", service: "set_value", entityId: VacationMode.temperatureId,
+                                              data: ["value": .number(temperature)]))
+        }
+        try await callAndWait(.power(entityId: VacationMode.switchId, on: true))
+        Haptics.success()
+    }
+
+    /// Turns the vacation mode off. HA switches the alarm off and all rooms back to "Komfort".
+    func stopVacation() {
+        guard let toggle = vacation?.toggle, !toggle.isUnavailable else { return }
         Haptics.tap()
-        var predicted = automation
-        predicted.state = on ? "on" : "off"
-        perform(.power(entityId: automation.entityId, on: on), predicted: predicted)
-        if on { perform(ServiceCall(domain: "automation", service: "trigger", entityId: automation.entityId)) }
+        var predicted = toggle
+        predicted.state = "off"
+        perform(.power(entityId: toggle.entityId, on: false), predicted: predicted)
+    }
+
+    /// Changes the vacation temperature; while on, HA passes it on to all rooms in "Abwesend" right away.
+    func setVacationTemperature(_ value: Double) {
+        guard let temperature = vacation?.temperature else { return }
+        setValue(temperature, to: value)
+    }
+
+    /// Changes the return; HA preheats 5 hours before it.
+    func setVacationReturn(_ date: Date) {
+        guard let entity = vacation?.returnTime else { return }
+        var predicted = entity
+        predicted.state = VacationMode.stateString(for: date)
+        predicted.attributes["timestamp"] = .number(date.timeIntervalSince1970.rounded())
+        perform(setReturnCall(date), predicted: predicted)
     }
 
     /// Switches all given lights on or off at once.
