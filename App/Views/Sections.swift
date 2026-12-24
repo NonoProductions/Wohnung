@@ -1,3 +1,4 @@
+import Charts
 import SwiftUI
 
 /// Rounded card with a coloured header, used for the sections of a room (Licht, Heizung, Raumklima …).
@@ -157,9 +158,12 @@ struct SensorTile: View {
                 .foregroundStyle(entity.tint)
                 .frame(width: 24)
             VStack(alignment: .leading, spacing: 1) {
+                // One line, like the other tiles: "1.178 ppm" shrinks a little instead of wrapping.
                 Text(entity.sensorValueText)
                     .font(.headline)
                     .monospacedDigit()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .contentTransition(.numericText())
                 Text(name)
                     .font(.caption)
@@ -174,6 +178,8 @@ struct SensorTile: View {
                     .accessibilityLabel(["Gut", "Mittel", "Schlecht"][rating])
             }
         }
+        // Fill the row, so both tiles of a row are the same height.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Color(.tertiarySystemGroupedBackground)))
         .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -218,7 +224,7 @@ struct SceneButton: View {
     }
 }
 
-/// Grid of Apple Home scenes, used on room pages and the overview.
+/// Grid of Apple Home scenes, used on room pages.
 struct SceneGrid: View {
     let scenes: [AppleScene]
     var body: some View {
@@ -286,6 +292,8 @@ struct ValueStepper: View {
 struct HeatingModePicker: View {
     let options: [String]
     let selection: String?
+    /// How a mode is named; during the vacation "Abwesend" becomes "Urlaub" (see `HomeStore.heatingModeLabel`).
+    var label: (String) -> String = { HeatingModePicker.label(for: $0) }
     let onSelect: (String) -> Void
 
     var body: some View {
@@ -296,15 +304,16 @@ struct HeatingModePicker: View {
                     Haptics.tap()
                     onSelect(option)
                 } label: {
+                    let name = label(option)
                     VStack(spacing: 4) {
-                        Image(systemName: Self.symbol(for: option)).font(.body.weight(.semibold))
-                        Text(Self.label(for: option)).font(.caption.weight(.semibold))
+                        Image(systemName: Self.symbol(for: name == "Urlaub" ? name : option)).font(.body.weight(.semibold))
+                        Text(name).font(.caption.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity, minHeight: 56)
                     .foregroundStyle(isSelected ? Color.white : Color.primary)
                     .background(
                         RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .fill(isSelected ? AnyShapeStyle(Self.tint(for: option).gradient) : AnyShapeStyle(Color(.tertiarySystemFill)))
+                            .fill(isSelected ? AnyShapeStyle(Self.tint(for: name == "Urlaub" ? name : option).gradient) : AnyShapeStyle(Color(.tertiarySystemFill)))
                     )
                 }
                 .buttonStyle(.plain)
@@ -340,6 +349,7 @@ struct HeatingModePicker: View {
         case "Nacht": "moon.fill"
         case "Abwesend": "figure.walk.departure"
         case "Manuell": "hand.raised.fill"
+        case "Urlaub": "airplane"
         default: "thermometer.medium"
         }
     }
@@ -349,6 +359,7 @@ struct HeatingModePicker: View {
         case "Komfort": .orange
         case "Nacht": .indigo
         case "Abwesend": .gray
+        case "Urlaub": .cyan
         default: .teal
         }
     }
@@ -411,7 +422,7 @@ struct RoomClimateHeader: View {
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     if room.currentTemperature != nil {
-                        Text("Im Raum").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
+                        Text(store.isStale ? "Aktualisiere …" : "Im Raum").font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
                     }
                     if let humidity = room.humidity {
                         Label(humidity.sensorValueText, systemImage: "humidity")
@@ -425,6 +436,8 @@ struct RoomClimateHeader: View {
                 Spacer()
             }
             .padding(.horizontal, 4)
+            .opacity(store.isStale ? 0.4 : 1)
+            .animation(.snappy, value: store.isStale)
             .animation(.snappy, value: room.currentTemperature)
         }
     }
@@ -438,6 +451,7 @@ struct RoomClimateHeader: View {
 
 /// Compact heating tile in a room; tapping opens the dial.
 struct HeatingTile: View {
+    @Environment(HomeStore.self) private var store
     let room: Room
     let heating: RoomHeating
     let onOpen: () -> Void
@@ -453,7 +467,7 @@ struct HeatingTile: View {
                     .symbolEffect(.pulse, options: .repeating, isActive: room.isHeating)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Heizung").font(.headline).foregroundStyle(.primary)
-                    Text(room.isHeating ? "Heizt" : heating.mode.map { HeatingModePicker.label(for: $0.state) } ?? "Soll-Temperatur")
+                    Text(room.isHeating ? "Heizt" : heating.mode.map { store.heatingModeLabel($0.state) } ?? "Soll-Temperatur")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -480,85 +494,236 @@ struct HeatingTile: View {
     }
 }
 
-/// The heater fans of a room: plug on/off in the header, speed slider and the automation switch.
+/// The heater fans of a room as a slim row that unfolds. Collapsed it shows how fast they turn (the fan spins
+/// at that speed) and who is in charge; unfolded it has Automatik/Manuell, speed, plug and the last 24 hours.
 struct HeaterFanCard: View {
     @Environment(HomeStore.self) private var store
     let fan: RoomFan
 
+    /// Remembered across launches, so the card stays the way it was left.
+    @AppStorage("heaterFanCardExpanded") private var isExpanded = false
     @State private var speed: Double = 0
     @State private var isEditing = false
+    @State private var history: [HistoryPoint]?
+
+    private let tint = Color.cyan
 
     var body: some View {
-        let tint = Color.cyan
-        SectionCard("Heizungslüfter", symbol: "fan.fill", tint: tint) {
-            if let power = fan.power {
-                Toggle("Steckdose", isOn: Binding(get: { fan.isPowered }, set: { store.setFanPower(fan, on: $0) }))
-                    .labelsHidden()
-                    .tint(tint)
-                    .disabled(power.isUnavailable)
-            }
-        } content: {
-            VStack(alignment: .leading, spacing: 14) {
+        let isRunning = fan.effectiveSpeed > 0
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                Haptics.tap()
+                withAnimation(.snappy) { isExpanded.toggle() }
+            } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "fan")
-                        .symbolVariant(fan.isRunning ? .fill : .none)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(fan.isRunning ? Color.white : Color.secondary)
-                        .frame(width: 44, height: 44)
-                        .background(Circle().fill(fan.isRunning ? AnyShapeStyle(tint.gradient) : AnyShapeStyle(Color(.tertiarySystemFill))))
-                        .symbolEffect(.pulse, options: .repeating, isActive: fan.isRunning)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(isEditing ? "Stufe \(Int(speed.rounded())) %" : fan.statusText)
-                            .font(.headline)
-                            .monospacedDigit()
-                            .contentTransition(.numericText())
-                        if fan.demand != nil {
-                            Text(fan.needsHeat ? "Raum braucht Wärme" : "Raum warm genug")
-                                .font(.subheadline)
-                                .foregroundStyle(fan.needsHeat ? Color.orange : Color.secondary)
-                        }
+                    SpinningFan(speed: fan.effectiveSpeed)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(isRunning ? Color.white : Color.secondary)
+                        .frame(width: 34, height: 34)
+                        .background(Circle().fill(isRunning ? AnyShapeStyle(tint.gradient) : AnyShapeStyle(Color(.tertiarySystemFill))))
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Heizungslüfter").font(.subheadline.weight(.semibold))
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
-                    Spacer()
+                    Spacer(minLength: 0)
+                    Text(speedText(isEditing ? speed : fan.effectiveSpeed))
+                        .font(.title3.weight(.semibold))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .foregroundStyle(isRunning ? tint : Color.secondary)
+                    Image(systemName: "chevron.down")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Heizungslüfter, \(speedText(fan.effectiveSpeed)), \(subtitle)")
+            .accessibilityHint(isExpanded ? "Zuklappen" : "Aufklappen")
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Slider(value: $speed, in: fan.speedRange, step: fan.speedStep) { editing in
-                        isEditing = editing
-                        if !editing, abs(speed - fan.speedValue) >= 0.5 { store.setFanSpeed(fan, to: speed) }
-                    }
-                    .tint(tint)
-                    .disabled(fan.power?.isUnavailable == true)
-                    .accessibilityLabel("Lüfterstufe")
-                    .accessibilityValue("\(Int(speed.rounded())) Prozent")
-                    HStack {
-                        Text("Halten").font(.caption2).foregroundStyle(.secondary)
-                        Spacer()
-                        Text("\(Int(fan.speedRange.upperBound)) %").font(.caption2).foregroundStyle(.secondary)
-                    }
-                }
-
-                if fan.automation != nil {
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 14) {
                     Divider()
-                    Toggle(isOn: Binding(get: { fan.isAutomatic }, set: { store.setFanAutomatic(fan, on: $0) })) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Automatik").font(.subheadline.weight(.semibold))
-                            Text(fan.isAutomatic
-                                 ? "Stufe nach Wärmebedarf und Licht. Von Hand Geändertes gilt bis zur nächsten Änderung."
-                                 : "Aus: Stufe und Steckdose bleiben, wie du sie stellst.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                    modePicker
+                    speedControl
+                    if let power = fan.power {
+                        Toggle("Steckdose", isOn: Binding(get: { fan.isPowered }, set: { store.setFanPower(fan, on: $0) }))
+                            .font(.subheadline)
+                            .tint(tint)
+                            .disabled(power.isUnavailable)
                     }
-                    .tint(tint)
+                    FanHistoryChart(points: history, tint: tint)
                 }
+                .padding(.top, 12)
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 22, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
+        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .opacity(fan.power?.isUnavailable == true ? 0.6 : 1)
-        .animation(.snappy, value: fan.speedValue)
-        .animation(.snappy, value: fan.isPowered)
+        .animation(.snappy, value: fan.effectiveSpeed)
+        .animation(.snappy, value: fan.isAutomatic)
         .onAppear { speed = fan.speedValue }
         .onChange(of: fan.speedValue) { _, value in if !isEditing { speed = value } }
+        .task(id: "\(isExpanded)-\(fan.effectiveSpeed)") {
+            guard isExpanded else { return }
+            // Give the recorder a moment after a change, then load the last 24 hours.
+            if history != nil { try? await Task.sleep(for: .seconds(1.5)) }
+            guard !Task.isCancelled, let points = try? await store.fanHistory(fan, hours: 24) else { return }
+            withAnimation(.easeOut(duration: 0.3)) { history = points }
+        }
+    }
+
+    /// Automatik or Manuell, like the heating modes. Moving the slider or the plug switches to Manuell by itself.
+    private var modePicker: some View {
+        HStack(spacing: 8) {
+            modeButton("Automatik", symbol: "wand.and.stars", isSelected: fan.isAutomatic) {
+                if !fan.isAutomatic { store.setFanAutomatic(fan, on: true) }
+            }
+            modeButton("Manuell", symbol: "hand.raised.fill", isSelected: !fan.isAutomatic) {
+                if fan.isAutomatic { store.setFanAutomatic(fan, on: false) }
+            }
+        }
+    }
+
+    private func modeButton(_ title: String, symbol: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(title, systemImage: symbol)
+                .font(.subheadline.weight(.semibold))
+                .frame(maxWidth: .infinity, minHeight: 40)
+                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                .background(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(isSelected ? AnyShapeStyle(tint.gradient) : AnyShapeStyle(Color(.tertiarySystemFill)))
+                )
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private var speedControl: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text("Stufe").font(.subheadline)
+                Spacer()
+                Text(speed <= 0 ? "Halten" : "\(Int(speed.rounded())) %")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+            }
+            Slider(value: $speed, in: fan.speedRange, step: fan.speedStep) { editing in
+                isEditing = editing
+                if !editing, abs(speed - fan.speedValue) >= 0.5 { store.setFanSpeed(fan, to: speed) }
+            }
+            .controlSize(.small)
+            .tint(tint)
+            .disabled(fan.power?.isUnavailable == true)
+            .accessibilityLabel("Lüfterstufe")
+            .accessibilityValue("\(Int(speed.rounded())) Prozent")
+        }
+    }
+
+    private func speedText(_ value: Double) -> String {
+        if fan.power?.isUnavailable == true { return "–" }
+        if !fan.isPowered && !isEditing { return "Aus" }
+        return "\(Int(value.rounded())) %"
+    }
+
+    /// Who is in charge, like the status line of the other tiles.
+    private var subtitle: String {
+        if fan.power?.isUnavailable == true { return "Nicht erreichbar" }
+        return fan.isAutomatic ? "Automatik" : "Manuell"
+    }
+}
+
+/// A fan symbol that turns as fast as the fans: a slow turn at low speed, about one turn per second at 100 %.
+private struct SpinningFan: View {
+    let speed: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let isSpinning = speed > 0 && !reduceMotion
+        TimelineView(.animation(paused: !isSpinning)) { context in
+            let turnsPerSecond = 0.15 + speed / 100 * 0.9
+            let angle = isSpinning
+                ? (context.date.timeIntervalSinceReferenceDate * turnsPerSecond * 360).truncatingRemainder(dividingBy: 360)
+                : 0
+            Image(systemName: speed > 0 ? "fan.fill" : "fan")
+                .rotationEffect(.degrees(angle))
+        }
+    }
+}
+
+/// How fast the fans turned over the last 24 hours (0 while the plug was off). Touch the chart to read a time.
+private struct FanHistoryChart: View {
+    /// `nil` while loading.
+    let points: [HistoryPoint]?
+    let tint: Color
+    @State private var selectedDate: Date?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Verlauf").font(.subheadline)
+                Spacer()
+                if let selectedDate, let point = point(at: selectedDate) {
+                    HStack(spacing: 6) {
+                        Text(point.value > 0 ? "\(Int(point.value.rounded())) %" : "Aus").fontWeight(.semibold)
+                        Text(selectedDate, format: .dateTime.hour().minute()).foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                    .monospacedDigit()
+                }
+            }
+            ZStack {
+                if let points, points.count > 1 {
+                    Chart {
+                        ForEach(points, id: \.date) { point in
+                            AreaMark(x: .value("Zeit", point.date), yStart: .value("Stufe", 0), yEnd: .value("Stufe", point.value))
+                                .interpolationMethod(.stepEnd)
+                                .foregroundStyle(LinearGradient(colors: [tint.opacity(0.3), tint.opacity(0.03)], startPoint: .top, endPoint: .bottom))
+                            LineMark(x: .value("Zeit", point.date), y: .value("Stufe", point.value))
+                                .interpolationMethod(.stepEnd)
+                                .foregroundStyle(tint)
+                                .lineStyle(StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round))
+                        }
+                        if let selectedDate {
+                            RuleMark(x: .value("Zeit", selectedDate))
+                                .foregroundStyle(Color.secondary.opacity(0.4))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                        }
+                    }
+                    .chartXSelection(value: $selectedDate)
+                    .chartYScale(domain: 0...100)
+                    .chartXScale(domain: Date.now.addingTimeInterval(-24 * 3600)...Date.now)
+                    // `.aligned` keeps the last hour label inside the chart instead of cutting it off.
+                    .chartXAxis { AxisMarks(preset: .aligned, values: .stride(by: .hour, count: 6)) { AxisGridLine(); AxisValueLabel(format: .dateTime.hour()) } }
+                    .chartYAxis {
+                        AxisMarks(position: .trailing, values: [0, 50, 100]) { value in
+                            AxisGridLine()
+                            AxisValueLabel { if let percent = value.as(Int.self) { Text("\(percent) %") } }
+                        }
+                    }
+                } else if points != nil {
+                    Text("Keine Daten").font(.caption).foregroundStyle(.secondary)
+                } else {
+                    RoundedRectangle(cornerRadius: 2).fill(Color(.tertiarySystemFill)).frame(height: 3)
+                }
+            }
+            .frame(height: 110)
+        }
+    }
+
+    /// The speed that was valid at a time: the last change before it.
+    private func point(at date: Date) -> HistoryPoint? {
+        guard let points else { return nil }
+        return points.last { $0.date <= date } ?? points.first
     }
 }
 
@@ -611,7 +776,10 @@ struct HeatingSheet: View {
 
             if let heating = room?.heating, let mode = heating.mode, !heating.modeOptions.isEmpty {
                 VStack(spacing: 8) {
-                    HeatingModePicker(options: heating.modeOptions, selection: mode.state) { store.selectHeatingMode(heating, $0) }
+                    VacationHeatingNote(mode: mode.state)
+                    HeatingModePicker(options: heating.modeOptions, selection: mode.state, label: { store.heatingModeLabel($0) }) {
+                        store.selectHeatingMode(heating, $0)
+                    }
                 }
                 .padding(.top, 12)
             }

@@ -6,7 +6,8 @@ import SwiftUI
 /// `ZUHAUSE_DEBUG_URL`, `ZUHAUSE_DEBUG_TOKEN`, `ZUHAUSE_DEBUG_FAVORITES` (comma separated)
 /// `ZUHAUSE_DEBUG_TAPS` (comma separated entity ids tapped a few seconds after launch),
 /// `ZUHAUSE_DEBUG_SETTINGS=1` (opens the settings), `ZUHAUSE_DEBUG_ROOM` (area id), `ZUHAUSE_DEBUG_HEATING=1` (opens its heating dial),
-/// `ZUHAUSE_DEBUG_WAKEUP=1` (opens the morning warm-up)
+/// `ZUHAUSE_DEBUG_WAKEUP=1` (opens the warm-up), `ZUHAUSE_DEBUG_FAN_EXPANDED=1|0` (heater fan row open or closed)
+/// `ZUHAUSE_DEBUG_VACATION=start|confirm` (opens the vacation start sheet; `confirm` also presses "einschalten", mock server only),
 /// `ZUHAUSE_DEBUG_DETAIL` (entity id whose detail sheet opens) and `ZUHAUSE_DEBUG_CHART_HOURS_AGO` (selects that time in its chart).
 @MainActor
 enum DebugLaunchOptions {
@@ -26,6 +27,9 @@ enum DebugLaunchOptions {
                 try? await Task.sleep(for: .seconds(3))
                 store.isShowingSettings = true
             }
+        }
+        if let expanded = environment["ZUHAUSE_DEBUG_FAN_EXPANDED"] {
+            UserDefaults.standard.set(expanded == "1", forKey: "heaterFanCardExpanded")
         }
         if let room = environment["ZUHAUSE_DEBUG_ROOM"] {
             store.roomPath = [room]

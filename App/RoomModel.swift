@@ -16,7 +16,7 @@ struct Room: Identifiable {
     var heating: RoomHeating?
     var fan: RoomFan?
     var thermostats: [HAEntity] = []
-    /// The room thermometer (preferred over the thermostat's own reading).
+    /// The room thermometer (preferred over the thermostat's own reading), see `HomeStore.roomThermometer`.
     var temperature: HAEntity?
     var humidity: HAEntity?
     /// Humidity, CO₂, air quality, particulate matter …
@@ -33,7 +33,9 @@ struct Room: Identifiable {
     var lightsOn: [HAEntity] { lights.filter { $0.state == "on" } }
 
     var currentTemperature: Double? {
-        temperature.flatMap { Double($0.state) } ?? thermostats.lazy.compactMap(\.currentTemperature).first
+        // The combined value already falls back to the corrected thermostat reading; the raw one would be wrong.
+        if let temperature, temperature.isCombinedRoomTemperature { return Double(temperature.state) }
+        return temperature.flatMap { Double($0.state) } ?? thermostats.lazy.compactMap(\.currentTemperature).first
     }
 
     var isHeating: Bool { thermostats.contains { $0.hvacAction == "heating" } }
@@ -66,10 +68,11 @@ struct RoomHeating {
     var learnedCount: Int { learnedMornings.flatMap { Int($0.state) } ?? 0 }
 
     /// Minutes before the wake-up time the room starts heating, as computed by
-    /// "Heizung: Vor dem Aufstehen aufwärmen": degrees to gain × learned minutes per degree, 15–240 min, 45 without a reading.
+    /// "Heizung: Zur eingestellten Zeit aufwärmen": degrees to gain × learned minutes per degree + 15 min until the
+    /// radiator is hot, 15–240 min in total, 60 without a reading. Keep in sync with that automation.
     func warmupLead(from current: Double?) -> Int {
-        guard let current, let target = wakeTemperatureValue else { return 45 }
-        return min(240, max(15, Int(((target - current) * minutesPerDegree).rounded())))
+        guard let current, let target = wakeTemperatureValue else { return 60 }
+        return min(240, max(15, Int(((target - current) * minutesPerDegree + 15).rounded())))
     }
     /// The modes one can choose. "Manuell" is left out: it is only set by turning the dial by hand
     /// (here or by "Heizung: Manuell erkennen" in HA).
@@ -98,6 +101,9 @@ struct RoomFan {
     let power: HAEntity?
     /// `automation.heizungslufter_<area>`: sets speed and plug from the room's heat demand, lights and heating mode.
     let automation: HAEntity?
+    /// `input_boolean.heizungslufter_<area>_manuell`: on while the user controls the fans; the automation then
+    /// changes nothing until it is switched off again (in the app or by a change of the heating mode).
+    let manual: HAEntity?
     /// `binary_sensor.<area>_braucht_warme`: room thermometer below the Wunschtemperatur.
     let demand: HAEntity?
 
@@ -108,7 +114,13 @@ struct RoomFan {
     var speedStep: Double { speed.attributes["step"]?.double ?? 5 }
     var isPowered: Bool { power.map { $0.state == "on" } ?? true }
     var isRunning: Bool { isPowered && speedValue > 0 }
-    var isAutomatic: Bool { automation?.state == "on" }
+    /// True while the automation is in charge.
+    var isAutomatic: Bool {
+        if let manual { return manual.state != "on" && automation?.state != "off" }
+        return automation?.state == "on"
+    }
+    /// How fast the fans really turn in %: the speed, or 0 while the plug is off.
+    var effectiveSpeed: Double { isPowered ? speedValue : 0 }
     var needsHeat: Bool { demand?.state == "on" }
 
     var statusText: String {
@@ -156,6 +168,9 @@ extension HAEntity {
     /// The group Hue creates for a whole room (as opposed to a zone like "Setup").
     var isHueRoom: Bool { isGroupLight && attributes["hue_type"]?.string == "room" }
 
+    /// `sensor.<area>_raumtemperatur`: computed in HA from the room thermometer or, if that fails, the corrected thermostat reading.
+    var isCombinedRoomTemperature: Bool { domain == "sensor" && entityId.hasSuffix("_raumtemperatur") }
+
     var isBattery: Bool { domain == "sensor" && deviceClass == "battery" }
 }
 
@@ -191,6 +206,21 @@ extension HomeStore {
         return areas.first { $0.id == areaId }?.name
     }
 
+    // MARK: Vacation
+
+    /// The vacation mode, nil if `input_boolean.urlaubsmodus` does not exist.
+    var vacation: VacationMode? { VacationMode(entities: entities) }
+
+    /// Label of a heating mode as shown in the app: "Komfort" is "Normal"; during the vacation "Abwesend"
+    /// is "Urlaub", and "Komfort" is "Vorheizen" once HA heats up before the return.
+    func heatingModeLabel(_ mode: String, now: Date = .now) -> String {
+        if let vacation, vacation.isOn {
+            if mode == "Abwesend" { return "Urlaub" }
+            if mode == "Komfort", vacation.isPreheating(at: now) { return "Vorheizen" }
+        }
+        return HeatingModePicker.label(for: mode)
+    }
+
     // MARK: Heating
 
     var heatingSettings: HeatingSettings {
@@ -209,11 +239,14 @@ extension HomeStore {
         let mode = entities["input_select.heizmodus_\(areaId)"]
             ?? inArea.first(where: { $0.domain == "input_select" && $0.entityId.contains("modus") })
         let settings = heatingSettings
+        // During the vacation HA sets the rooms in "Abwesend" to the vacation temperature instead.
+        let vacation = vacation
+        let awayTemperature = vacation?.isOn == true ? vacation?.temperatureValue : nil
         return RoomHeating(
             target: target, mode: mode,
             warmup: entities["input_number.aufwarmtemperatur_\(areaId)"],
             nightTemperature: settings.nightTemperature.flatMap { Double($0.state) },
-            awayTemperature: settings.awayTemperature.flatMap { Double($0.state) },
+            awayTemperature: awayTemperature ?? settings.awayTemperature.flatMap { Double($0.state) },
             wakeEnabled: entities["input_boolean.morgens_aufwarmen_\(areaId)"],
             wakeTemperature: entities["input_number.morgentemperatur_\(areaId)"],
             warmupRate: entities["input_number.aufheizzeit_\(areaId)"],
@@ -230,6 +263,7 @@ extension HomeStore {
         return RoomFan(
             speed: speed, power: power,
             automation: entities["automation.heizungslufter_\(areaId)"],
+            manual: entities["input_boolean.heizungslufter_\(areaId)_manuell"],
             demand: entities["binary_sensor.\(areaId)_braucht_warme"]
         )
     }
@@ -286,6 +320,14 @@ extension HomeStore {
         return !categorizedEntities.contains(entity.entityId) || entity.isBattery
     }
 
+    /// The thermometer shown for a room: the value computed in HA (`sensor.<area>_raumtemperatur`), which the heating
+    /// uses too, otherwise the first sensor of the room with a reading.
+    private func roomThermometer(areaId: String, candidates: [HAEntity]) -> HAEntity? {
+        if let combined = entities["sensor.\(areaId)_raumtemperatur"] { return combined }
+        let sorted = candidates.sorted { $0.entityId < $1.entityId }
+        return sorted.first { Double($0.state) != nil } ?? sorted.first
+    }
+
     var rooms: [Room] {
         let visible = entities.values.filter(isVisible)
         let groups = visible.filter(\.isGroupLight)
@@ -298,7 +340,8 @@ extension HomeStore {
         }.map(\.entityId))
         let groupedLamps = Set(groups.filter { !$0.isHueRoom || redundantHueRooms.contains($0.entityId) }.flatMap(\.groupMembers))
         let thermostatDevices = Set(visible.filter { $0.kind == .climate }.compactMap { entityDevices[$0.entityId] })
-        var consumed = Set(heatingSettings.entityIds)
+        // The vacation helpers have their own card on the overview.
+        var consumed = Set(heatingSettings.entityIds + VacationMode.entityIds)
 
         var byArea = Dictionary(uniqueKeysWithValues: areas.map {
             ($0.id, Room(id: $0.id, name: $0.name, symbol: Self.symbol(for: $0)))
@@ -314,11 +357,12 @@ extension HomeStore {
             if let fan = roomFan(areaId: area.id) {
                 byArea[area.id]?.fan = fan
                 // The plug is controlled in the fan card, not as a separate device tile.
-                for entity in [fan.speed, fan.power, fan.demand].compactMap({ $0 }) { consumed.insert(entity.entityId) }
+                for entity in [fan.speed, fan.power, fan.demand, fan.manual].compactMap({ $0 }) { consumed.insert(entity.entityId) }
             }
         }
 
         var other = Room(id: "", name: "Weitere", symbol: "square.grid.2x2")
+        var thermometers: [String: [HAEntity]] = [:]
 
         for entity in visible where !consumed.contains(entity.entityId) {
             if entity.kind == .light, groupedLamps.contains(entity.entityId) || entity.isHueRoom { continue }
@@ -345,8 +389,8 @@ extension HomeStore {
                 } else if let device = entityDevices[entity.entityId], thermostatDevices.contains(device) {
                     // Thermostat extras such as "HLK-Aktion" are already shown in the heating card.
                     continue
-                } else if entity.deviceClass == "temperature", byArea[areaId]!.temperature == nil {
-                    byArea[areaId]!.temperature = entity
+                } else if entity.deviceClass == "temperature" {
+                    thermometers[areaId, default: []].append(entity)
                 } else if entity.deviceClass != "temperature", entity.domain == "sensor", entity.sensorLabel != nil {
                     // Only real room readings, like on the dashboard (no Hue entertainment areas or other status flags).
                     if entity.deviceClass == "humidity", byArea[areaId]!.humidity == nil {
@@ -357,6 +401,10 @@ extension HomeStore {
             default:
                 byArea[areaId]!.devices.append(entity)
             }
+        }
+
+        for area in areas {
+            byArea[area.id]?.temperature = roomThermometer(areaId: area.id, candidates: thermometers[area.id] ?? [])
         }
 
         var result = areas.compactMap { byArea[$0.id] }

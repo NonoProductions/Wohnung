@@ -91,11 +91,12 @@ final class HAWebSocketClient {
 
         return try await withCheckedThrowingContinuation { continuation in
             pending[id] = continuation
-            Task {
-                do {
-                    try await task.send(.string(text))
-                } catch {
-                    self.pending.removeValue(forKey: id)?.resume(throwing: HAError.disconnected)
+            // Enqueue synchronously: Home Assistant rejects IDs that arrive out of order, and
+            // separate tasks (or the async `send`) do not preserve the order of concurrent commands.
+            task.send(.string(text)) { @Sendable [weak self] error in
+                guard error != nil else { return }
+                Task { @MainActor in
+                    self?.pending.removeValue(forKey: id)?.resume(throwing: HAError.disconnected)
                 }
             }
         }

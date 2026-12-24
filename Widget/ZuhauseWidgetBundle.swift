@@ -6,6 +6,7 @@ import WidgetKit
 struct ZuhauseWidgetBundle: WidgetBundle {
     var body: some Widget {
         FavoritesWidget()
+        VacationWidget()
     }
 }
 

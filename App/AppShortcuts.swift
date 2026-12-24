@@ -31,5 +31,23 @@ struct ZuhauseShortcuts: AppShortcutsProvider {
             shortTitle: "Umschalten",
             systemImageName: "arrow.triangle.2.circlepath"
         )
+        AppShortcut(
+            intent: StartVacationIntent(),
+            phrases: [
+                "Urlaubsmodus an mit \(.applicationName)",
+                "Schalte in \(.applicationName) den Urlaubsmodus ein",
+            ],
+            shortTitle: "Urlaubsmodus an",
+            systemImageName: "airplane"
+        )
+        AppShortcut(
+            intent: StopVacationIntent(),
+            phrases: [
+                "Urlaubsmodus aus mit \(.applicationName)",
+                "Schalte in \(.applicationName) den Urlaubsmodus aus",
+            ],
+            shortTitle: "Urlaubsmodus aus",
+            systemImageName: "airplane.arrival"
+        )
     }
 }

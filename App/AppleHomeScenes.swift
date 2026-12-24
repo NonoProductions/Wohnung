@@ -45,14 +45,6 @@ final class AppleHomeScenes {
         scenes.filter { $0.roomName.map { Self.sameName($0, name) } ?? false }
     }
 
-    /// Scenes that span several rooms or whose room does not exist in the app.
-    func otherScenes(roomNames: [String]) -> [AppleScene] {
-        scenes.filter { scene in
-            guard let room = scene.roomName else { return true }
-            return !roomNames.contains { Self.sameName($0, room) }
-        }
-    }
-
     func run(_ scene: AppleScene) {
         guard let entry = actionSets[scene.id] else { return }
         Haptics.tap()

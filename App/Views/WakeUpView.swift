@@ -1,22 +1,50 @@
 import SwiftUI
 
-/// One room taking part in the morning warm-up, with its estimated start.
+/// One room taking part in the warm-up, and what happens with it before the set time.
 private struct WakePlan: Identifiable {
+    enum Status: Equatable {
+        /// Starts this many minutes before the set time.
+        case start(minutes: Int)
+        /// Already set to (at least) its target temperature, but still cooler: the heating is already on its way,
+        /// "Heizung: Zur eingestellten Zeit aufwärmen" has nothing left to start.
+        case heating
+        /// Set to and at its target temperature.
+        case warm
+    }
+
     let room: Room
     let heating: RoomHeating
-    /// Minutes before the wake-up time; `nil` if the room is already set at least as warm as its morning temperature
-    /// (then "Heizung: Vor dem Aufstehen aufwärmen" leaves it alone, whatever its mode).
-    let lead: Int?
+    let status: Status
 
     var id: String { room.id }
+
+    /// Minutes before the set time, only for rooms that still have to start.
+    var lead: Int? {
+        if case .start(let minutes) = status { return minutes }
+        return nil
+    }
 
     @MainActor
     static func all(in store: HomeStore) -> [WakePlan] {
         store.rooms.compactMap { room in
-            guard let heating = room.heating, heating.wakeTemperature != nil else { return nil }
-            let alreadyWarm = heating.targetValue.flatMap { target in heating.wakeTemperatureValue.map { target >= $0 } } ?? false
-            let lead = alreadyWarm ? nil : heating.warmupLead(from: room.currentTemperature)
-            return WakePlan(room: room, heating: heating, lead: lead)
+            guard let heating = room.heating, let target = heating.wakeTemperatureValue else { return nil }
+            let status: Status
+            if let setTo = heating.targetValue, setTo >= target {
+                // Within a few tenths counts as reached; room thermometers rarely sit exactly on the value.
+                status = (room.currentTemperature ?? -100) >= target - 0.2 ? .warm : .heating
+            } else {
+                status = .start(minutes: heating.warmupLead(from: room.currentTemperature))
+            }
+            return WakePlan(room: room, heating: heating, status: status)
+        }
+    }
+
+    /// "17:40", "Heizt schon" or "Warm", for the timeline and VoiceOver.
+    func statusText(wakeMinutes: Int) -> String {
+        switch status {
+        case .start(let minutes): "Start \(HeatingSettings.clock(wakeMinutes - minutes))"
+        case .heating: "Heizt schon"
+        case .warm: "Warm"
         }
     }
 }
@@ -54,7 +82,7 @@ struct WakeUpView: View {
             .padding(.vertical, 8)
         }
         .background(Color(.systemGroupedBackground))
-        .navigationTitle("Morgens aufwärmen")
+        .navigationTitle("Aufwärmen")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -83,7 +111,7 @@ private struct WakeTimeCard: View {
         let isOn = settings.morningWarmup?.state == "on"
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 12) {
-                Image(systemName: "sunrise.fill")
+                Image(systemName: "clock.fill")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(isOn ? Color.white : Color.secondary)
                     .frame(width: 40, height: 40)
@@ -92,7 +120,7 @@ private struct WakeTimeCard: View {
                     .font(.headline)
                 Spacer()
                 if let master = settings.morningWarmup {
-                    Toggle("Morgens aufwärmen", isOn: Binding(get: { isOn }, set: { _ in store.tap(master) }))
+                    Toggle("Aufwärmen", isOn: Binding(get: { isOn }, set: { _ in store.tap(master) }))
                         .labelsHidden()
                         .tint(.orange)
                 }
@@ -152,45 +180,44 @@ private struct WakeTimeline: View {
         let span = max(60, Int((Double(longest) / 30).rounded(.up)) * 30)
         VStack(spacing: 12) {
             if plans.isEmpty {
-                Label("Kein Raum ausgewählt", systemImage: "bed.double")
+                Label("Kein Raum ausgewählt", systemImage: "square.dashed")
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 44)
             } else {
                 ForEach(plans) { plan in
-                    HStack(spacing: 10) {
-                        Image(systemName: plan.room.symbol)
-                            .font(.system(size: 14, weight: .semibold))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(plan.room.name)
+                            .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .frame(width: 22)
                         bar(plan, span: span)
                     }
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel(plan.room.name)
-                    .accessibilityValue(plan.lead.map { "Start \(HeatingSettings.clock(wakeMinutes - $0))" } ?? "Schon warm eingestellt")
+                    .accessibilityValue(plan.statusText(wakeMinutes: wakeMinutes))
                 }
                 HStack {
                     Text(HeatingSettings.clock(wakeMinutes - span))
                     Spacer()
-                    Label(HeatingSettings.clock(wakeMinutes), systemImage: "sunrise.fill")
+                    Label(HeatingSettings.clock(wakeMinutes), systemImage: "clock.fill")
                         .foregroundStyle(.orange)
                 }
                 .font(.footnote.weight(.semibold))
                 .monospacedDigit()
                 .foregroundStyle(.secondary)
-                .padding(.leading, 32)
                 .accessibilityHidden(true)
             }
         }
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 24, style: .continuous).fill(Color(.secondarySystemGroupedBackground)))
-        .animation(.snappy, value: plans.map(\.lead))
+        .animation(.snappy, value: plans.map(\.status))
     }
 
     private func bar(_ plan: WakePlan, span: Int) -> some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
                 Capsule().fill(Color(.tertiarySystemFill))
-                if let lead = plan.lead {
+                switch plan.status {
+                case .start(let lead):
                     let width = max(56, geo.size.width * CGFloat(lead) / CGFloat(span))
                     Capsule()
                         .fill(Color.orange.gradient)
@@ -203,11 +230,25 @@ private struct WakeTimeline: View {
                                 .padding(.leading, 10)
                         }
                         .frame(maxWidth: .infinity, alignment: .trailing)
-                } else {
-                    Label("Schon warm eingestellt", systemImage: "checkmark")
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 10)
+                case .heating:
+                    // Already running: the whole bar, lighter than a planned start.
+                    Capsule()
+                        .fill(Color.orange.opacity(0.22))
+                        .overlay(alignment: .leading) {
+                            Label("Heizt schon", systemImage: "flame.fill")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.leading, 10)
+                        }
+                case .warm:
+                    Capsule()
+                        .fill(Color.green.opacity(0.18))
+                        .overlay(alignment: .leading) {
+                            Label("Warm", systemImage: "checkmark")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .padding(.leading, 10)
+                        }
                 }
             }
         }
@@ -305,7 +346,7 @@ private struct LearningBadge: View {
         .padding(.vertical, 3)
         .background(Capsule().fill(tint.opacity(0.12)))
         .accessibilityElement(children: .combine)
-        .accessibilityLabel(count == 0 ? "Aufheizzeit geschätzt" : "Aufheizzeit aus \(count) Morgen gelernt")
+        .accessibilityLabel(count == 0 ? "Aufheizzeit geschätzt" : "Aufheizzeit aus \(count) Messungen gelernt")
     }
 }
 
@@ -321,24 +362,29 @@ struct WakeUpCard: View {
             let plans = WakePlan.all(in: store).filter(\.heating.isWakeEnabled)
             let firstStart = plans.compactMap(\.lead).max().map { HeatingSettings.clock(wakeMinutes - $0) }
             HStack(spacing: 12) {
-                Image(systemName: "sunrise.fill")
+                Image(systemName: "clock.fill")
                     .font(.system(size: 18, weight: .semibold))
                     .foregroundStyle(isOn ? Color.white : Color.secondary)
                     .frame(width: 40, height: 40)
                     .background(Circle().fill(isOn ? AnyShapeStyle(Color.orange.gradient) : AnyShapeStyle(Color(.tertiarySystemFill))))
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(isOn ? "Warm um \(HeatingSettings.clock(wakeMinutes))" : "Morgens aufwärmen")
+                    Text(isOn ? "Warm um \(HeatingSettings.clock(wakeMinutes))" : "Aufwärmen")
                         .font(.headline)
                         .monospacedDigit()
                         .contentTransition(.numericText())
                     HStack(spacing: 4) {
-                        if isOn, let firstStart {
-                            Image(systemName: "flame.fill").foregroundStyle(.orange)
-                            Text("ab \(firstStart)").monospacedDigit()
-                            ForEach(plans) { plan in
-                                Image(systemName: plan.room.symbol)
+                        if isOn, !plans.isEmpty {
+                            if let firstStart {
+                                Image(systemName: "flame.fill").foregroundStyle(.orange)
+                                Text("ab \(firstStart)").monospacedDigit()
+                            } else if plans.allSatisfy({ $0.status == .warm }) {
+                                Image(systemName: "checkmark").foregroundStyle(.green)
+                                Text("Warm")
+                            } else {
+                                Image(systemName: "flame.fill").foregroundStyle(.orange)
+                                Text("Heizt schon")
                             }
-                            .padding(.leading, 2)
+                            if plans.count > 1 { Text("· \(plans.count) Räume") }
                         } else {
                             Text(isOn ? "Kein Raum ausgewählt" : "Aus")
                         }
@@ -348,7 +394,7 @@ struct WakeUpCard: View {
                     .lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Toggle("Morgens aufwärmen", isOn: Binding(get: { isOn }, set: { _ in store.tap(master) }))
+                Toggle("Aufwärmen", isOn: Binding(get: { isOn }, set: { _ in store.tap(master) }))
                     .labelsHidden()
                     .tint(.orange)
             }

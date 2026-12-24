@@ -60,7 +60,8 @@ enum ServerResolver {
 
     /// Short timeout for local addresses so we fail over quickly when away from home.
     static func timeout(for url: URL, configuration: ServerConfiguration) -> TimeInterval {
-        url == configuration.localURL ? 5 : 15
+        guard url == configuration.localURL else { return 15 }
+        return configuration.externalURL == nil ? 5 : 3
     }
 }
 

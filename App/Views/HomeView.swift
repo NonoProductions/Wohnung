@@ -3,7 +3,6 @@ import SwiftUI
 /// Overview: heating shortcuts and one card per room.
 struct HomeView: View {
     @Environment(HomeStore.self) private var store
-    @Environment(AppleHomeScenes.self) private var appleScenes
 
     var body: some View {
         @Bindable var store = store
@@ -11,17 +10,9 @@ struct HomeView: View {
         NavigationStack(path: $store.roomPath) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 24) {
+                    VacationBanner()
                     HeatingQuickActions()
                     WakeUpCard()
-
-                    // Apple Home scenes spanning several rooms (or rooms the app does not have).
-                    let otherScenes = appleScenes.otherScenes(roomNames: rooms.map(\.name))
-                    if !rooms.isEmpty, !otherScenes.isEmpty {
-                        VStack(alignment: .leading, spacing: 10) {
-                            SectionTitle("Szenen", symbol: "sparkles")
-                            SceneGrid(scenes: otherScenes)
-                        }
-                    }
 
                     if !rooms.isEmpty {
                         VStack(alignment: .leading, spacing: 10) {
@@ -90,6 +81,13 @@ private struct RoomCard: View {
                     .frame(width: 40, height: 40)
                     .background(Circle().fill(lightsOn.isEmpty ? AnyShapeStyle(Color(.tertiarySystemFill)) : AnyShapeStyle(Color.yellow.gradient)))
                 Spacer()
+                if isAwayForVacation {
+                    Image(systemName: "airplane")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                        .frame(width: 40, height: 40)
+                        .accessibilityLabel("Wegen Urlaub auf Abwesend")
+                }
                 if !room.lights.isEmpty {
                     Button {
                         store.setLights(lightsOn.isEmpty ? room.lights : lightsOn, on: lightsOn.isEmpty)
@@ -118,6 +116,7 @@ private struct RoomCard: View {
                     Label("\(Int(humidity.rounded())) %", systemImage: "humidity")
                 }
             }
+            .opacity(store.isStale ? 0.4 : 1)
             .font(.caption.weight(.medium))
             .foregroundStyle(.secondary)
             .labelStyle(CompactLabelStyle())
@@ -147,8 +146,15 @@ private struct RoomCard: View {
         if !room.lights.isEmpty {
             parts.append(lightsOn == 0 ? "Licht aus" : lightsOn == 1 ? "1 Licht an" : "\(lightsOn) Lichter an")
         }
-        if let mode = room.heating?.mode?.state { parts.append(mode) }
+        if let mode = room.heating?.mode?.state {
+            parts.append(isAwayForVacation ? "Urlaub" : store.vacation?.isOn == true ? store.heatingModeLabel(mode) : mode)
+        }
         return parts.joined(separator: " · ")
+    }
+
+    /// The room stands on "Abwesend" because the vacation mode is on.
+    private var isAwayForVacation: Bool {
+        store.vacation?.isOn == true && room.heating?.mode?.state == "Abwesend"
     }
 }
 
@@ -179,7 +185,6 @@ struct RoomView: View {
                     if let heating = room.heating {
                         HeatingTile(room: room, heating: heating) { isShowingHeating = true }
                     }
-                    if let fan = room.fan { HeaterFanCard(fan: fan) }
                     if !room.lights.isEmpty { lightSection(room) }
                     if !room.airSensors.isEmpty {
                         SectionCard("Raumklima", symbol: "aqi.medium", tint: .teal) {
@@ -190,6 +195,7 @@ struct RoomView: View {
                             }
                         }
                     }
+                    if let fan = room.fan { HeaterFanCard(fan: fan) }
                     if !room.devices.isEmpty {
                         SectionCard("Geräte", symbol: "switch.2", tint: .green) {
                             TileGrid(spacing: 10) {

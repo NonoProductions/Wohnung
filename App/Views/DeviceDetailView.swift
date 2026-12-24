@@ -550,26 +550,85 @@ private struct SensorDetail: View {
                 .font(.system(size: 56, weight: .light, design: .rounded))
                 .contentTransition(.numericText())
                 .multilineTextAlignment(.center)
-            if let changed = lastChanged {
-                Text("Geändert \(changed, format: .relative(presentation: .named))")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+            Group {
+                if store.isStale {
+                    Text("Wird aktualisiert …")
+                } else if let reported = HAEntity.parseTimestamp(entity.lastChanged) {
+                    // Keeps the relative times running while the view is open.
+                    TimelineView(.periodic(from: .now, by: 30)) { _ in
+                        reportText(since: reported)
+                    }
+                }
             }
+            .multilineTextAlignment(.center)
+            .font(.subheadline)
+            .foregroundStyle(.secondary)
             if entity.domain == "sensor" {
                 SensorHistoryCard(entity: entity, history: history, isNumeric: isNumeric)
                     .padding(.top, 16)
             }
         }
-        .task(id: entity.entityId) {
-            let loaded = (try? await store.stateHistory(of: [entity.entityId], hours: 24))?[entity.entityId] ?? []
+        // Reloads on every new value and once the connection is back, so the chart never lags behind.
+        .task(id: HistoryRequest(entityId: entity.entityId, state: entity.state, isStale: store.isStale)) {
+            guard !store.isStale else { return }
+            guard var loaded = try? await store.stateHistory(of: [entity.entityId], hours: 24)[entity.entityId] else {
+                if !Task.isCancelled, !store.isStale, history == nil { history = [] }
+                return
+            }
+            guard !Task.isCancelled else { return }
+            // The history ends at the last change; the value is still valid now.
+            if isNumeric { loaded.append(StateChange(date: .now, state: entity.state)) }
             withAnimation(.easeOut(duration: 0.35)) { history = loaded }
         }
     }
 
-    private var lastChanged: Date? {
-        guard let text = entity.lastChanged else { return nil }
-        return (try? Date(text, strategy: .iso8601.year().month().day().time(includingFractionalSeconds: true).timeZone(separator: .colon)))
-            ?? (try? Date(text, strategy: .iso8601))
+    private struct HistoryRequest: Equatable {
+        let entityId: String
+        let state: String
+        let isStale: Bool
+    }
+
+    /// Sensors only report changes, so an older time does not mean an old value. The second line shows
+    /// that the device is still reporting when another of its readings is newer.
+    @ViewBuilder
+    private func reportText(since reported: Date) -> some View {
+        if entity.isUnavailable {
+            Text("Sensor nicht erreichbar seit \(Self.startText(reported))")
+        } else if entity.state == "unknown" {
+            Text("Kein Messwert seit \(Self.startText(reported))")
+        } else {
+            VStack(spacing: 2) {
+                Text("Neuester Wert, gemeldet \(Self.relativeText(reported))")
+                if let latest = latestDeviceReport, latest.timeIntervalSince(reported) >= 60 {
+                    Text("Sensor meldet sich weiter, zuletzt \(Self.relativeText(latest))")
+                }
+            }
+        }
+    }
+
+    /// When another reading of the same device last changed, nil for helpers without a device.
+    private var latestDeviceReport: Date? {
+        guard let device = store.entityDevices[entity.entityId] else { return nil }
+        return store.entities.values
+            .filter {
+                $0.entityId != entity.entityId && store.entityDevices[$0.entityId] == device
+                    && ["sensor", "binary_sensor"].contains($0.domain) && !$0.isUnavailable && $0.state != "unknown"
+            }
+            .compactMap { HAEntity.parseTimestamp($0.lastChanged) }
+            .max()
+    }
+
+    /// "vor 7 Minuten". Never in the future, even if the clocks of iPhone and Home Assistant differ.
+    private static func relativeText(_ date: Date) -> String {
+        guard date.timeIntervalSinceNow < -1 else { return "gerade eben" }
+        return date.formatted(.relative(presentation: .numeric))
+    }
+
+    /// "19:37 Uhr" today, otherwise "22. Dez., 19:37 Uhr".
+    private static func startText(_ date: Date) -> String {
+        let time = date.formatted(date: .omitted, time: .shortened)
+        if Calendar.current.isDateInToday(date) { return "\(time) Uhr" }
+        return "\(date.formatted(.dateTime.day().month(.abbreviated))), \(time) Uhr"
     }
 }
 
